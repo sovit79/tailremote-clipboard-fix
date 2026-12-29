@@ -25,65 +25,98 @@ function sha256(filePath) {
 function runPatch(args) {
   return spawnSync(process.execPath, [PATCH_SCRIPT, ...args], { encoding: "utf8" });
 }
+// Copy the pristine (unpatched) app.js into dest, tolerating an already-patched install.
+function pristineInto(dest) {
+  assert.ok(fs.existsSync(PRISTINE_SOURCE), `Expected pristine app.js at ${PRISTINE_SOURCE} (set TAILREMOTE_PRISTINE_APP_JS)`);
+  if (fs.readFileSync(PRISTINE_SOURCE, "utf8").includes("TAILREMOTE_CLIPBOARD_PATCH_START")) {
+    const bak = `${PRISTINE_SOURCE}.orig.bak`;
+    assert.ok(fs.existsSync(bak), "Installed app.js already patched and no pristine .orig.bak found");
+    fs.copyFileSync(bak, dest);
+  } else {
+    fs.copyFileSync(PRISTINE_SOURCE, dest);
+  }
+  try { fs.chmodSync(dest, 0o644); } catch {}
+}
+function mkTarget() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tailremote-patch-v5-test-"));
+  const appJs = path.join(dir, "app.js");
+  return { dir, appJs, backup: `${appJs}.orig.bak` };
+}
 
-describe("TailRemote clipboard patch v4", () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tailremote-patch-v4-test-"));
-  const tmpAppJs = path.join(tmpDir, "app.js");
-  const tmpBackup = `${tmpAppJs}.orig.bak`;
-  after(() => { fs.rmSync(tmpDir, { recursive: true, force: true }); });
+describe("TailRemote clipboard patch v5", () => {
+  const a = mkTarget();
+  const b = mkTarget();
+  after(() => { fs.rmSync(a.dir, { recursive: true, force: true }); fs.rmSync(b.dir, { recursive: true, force: true }); });
 
-  it("checks, applies v4 cleanly, fixes clipboard-rich, validates syntax, stays idempotent, restores byte-identically", () => {
-    assert.ok(fs.existsSync(PRISTINE_SOURCE), `Expected pristine app.js at ${PRISTINE_SOURCE} (set TAILREMOTE_PRISTINE_APP_JS)`);
-    fs.copyFileSync(PRISTINE_SOURCE, tmpAppJs);
-    const originalHash = sha256(tmpAppJs);
-    const original = fs.readFileSync(tmpAppJs, "utf8");
-    // Pristine fixture must be unpatched; if the installed copy is already v4, skip core assertions gracefully.
-    if (original.includes("TAILREMOTE_CLIPBOARD_PATCH_START")) {
-      // Use the .orig.bak sibling if present as the pristine base.
-      const bak = `${PRISTINE_SOURCE}.orig.bak`;
-      assert.ok(fs.existsSync(bak), "Installed app.js already patched and no pristine .orig.bak found");
-      fs.copyFileSync(bak, tmpAppJs);
-    }
-    try { fs.chmodSync(tmpAppJs, 0o644); } catch {}
-    const baseHash = sha256(tmpAppJs);
+  it("applies v5 cleanly (rich fix + modal + watcher), validates syntax, stays idempotent, restores byte-identically", () => {
+    pristineInto(a.appJs);
+    const baseHash = sha256(a.appJs);
 
-    const check1 = runPatch(["--check", "--target", tmpAppJs]);
+    const check1 = runPatch(["--check", "--target", a.appJs]);
     assert.equal(check1.status, 0, check1.stderr || check1.stdout);
     assert.match(check1.stdout, /READY TO PATCH/);
 
-    const apply1 = runPatch(["--apply", "--target", tmpAppJs]);
+    const apply1 = runPatch(["--apply", "--target", a.appJs]);
     assert.equal(apply1.status, 0, apply1.stderr || apply1.stdout);
-    assert.ok(fs.existsSync(tmpBackup), "Backup .orig.bak should be created");
-    assert.equal(sha256(tmpBackup), baseHash, "Backup must match original SHA-256");
+    assert.ok(fs.existsSync(a.backup), "Backup .orig.bak should be created");
+    assert.equal(sha256(a.backup), baseHash, "Backup must match original SHA-256");
 
-    const patched = fs.readFileSync(tmpAppJs, "utf8");
+    const patched = fs.readFileSync(a.appJs, "utf8");
     assert.ok(
       patched.includes('if("clipboard-rich"===e.type){N({clearEchoes:!0});void G(t);return}'),
       "Patch 1 should fetch plain text on clipboard-rich instead of swallowing it"
     );
     assert.ok(!patched.includes('if("clipboard-rich"===e.type)return void N({clearEchoes:!0});'),
       "Old swallowing line must be gone");
-    assert.ok(patched.includes("/* PATCH_VERSION=4 */"), "Addon version marker should be v4");
+    assert.ok(patched.includes("/* PATCH_VERSION=5 */"), "Addon version marker should be v5");
     assert.ok(patched.includes("trClipPull") && patched.includes("trClipPush"), "Both-direction buttons should exist");
     assert.ok(patched.includes("Alt+Shift+C") || patched.includes('ev.code === "KeyC"'), "Alt+Shift+C shortcut should exist");
-    assert.equal((patched.match(/TAILREMOTE_CLIPBOARD_PATCH_START/g) || []).length, 1, "Addon marker exactly once");
+    assert.equal((patched.match(/TAILREMOTE_CLIPBOARD_PATCH_START/g) || []).length, 1, "Modal addon marker exactly once");
 
-    const tmpMjs = path.join(tmpDir, "app.check.mjs");
-    fs.copyFileSync(tmpAppJs, tmpMjs);
+    // v5 clipboard watcher (notify-on-change) block
+    assert.equal((patched.match(/TAILREMOTE_CLIPBOARD_WATCH_START/g) || []).length, 1, "Watcher marker exactly once");
+    assert.ok(patched.includes('/api/clipboard", { method: "GET", cache: "no-store" }'), "Watcher polls GET /api/clipboard");
+    assert.ok(patched.includes("tailremote.clipboardPatch.watch"), "Watcher prefs should be persisted");
+    assert.ok(patched.includes("trClipToast") && patched.includes("trClipWatchBox"), "Notification toast + settings box should exist");
+    assert.ok(patched.includes("__trClipWatchCheck") && patched.includes("__trClipWatchPush"), "Watcher should expose test hooks");
+    assert.ok(patched.includes("hostBaselineDone") && patched.includes("localBaselineDone"), "Baseline flags: an empty->content change must still notify");
+
+    const tmpMjs = path.join(a.dir, "app.check.mjs");
+    fs.copyFileSync(a.appJs, tmpMjs);
     const syntax = spawnSync(process.execPath, ["--check", tmpMjs], { encoding: "utf8" });
     assert.equal(syntax.status, 0, syntax.stderr || syntax.stdout);
 
-    const patchedHash = sha256(tmpAppJs);
-    const apply2 = runPatch(["--apply", "--target", tmpAppJs]);
+    const patchedHash = sha256(a.appJs);
+    const apply2 = runPatch(["--apply", "--target", a.appJs]);
     assert.equal(apply2.status, 0, apply2.stderr || apply2.stdout);
-    assert.equal(sha256(tmpAppJs), patchedHash, "Second apply must produce identical output");
+    assert.equal(sha256(a.appJs), patchedHash, "Second apply must produce identical output");
 
-    const check2 = runPatch(["--check", "--target", tmpAppJs]);
+    const check2 = runPatch(["--check", "--target", a.appJs]);
     assert.equal(check2.status, 0, check2.stderr || check2.stdout);
-    assert.match(check2.stdout, /ALREADY PATCHED \(v4\)/);
+    assert.match(check2.stdout, /ALREADY PATCHED \(v5\)/);
 
-    const restore = runPatch(["--restore", "--target", tmpAppJs]);
+    const restore = runPatch(["--restore", "--target", a.appJs]);
     assert.equal(restore.status, 0, restore.stderr || restore.stdout);
-    assert.equal(sha256(tmpAppJs), baseHash, "Restored file must match original byte-for-byte");
+    assert.equal(sha256(a.appJs), baseHash, "Restored file must match original byte-for-byte");
+  });
+
+  it("upgrades an installed v4 patch to v5 from the pristine backup", () => {
+    pristineInto(b.appJs);
+    const pristine = fs.readFileSync(b.appJs, "utf8");
+    const v4Block = [
+      "/* === TAILREMOTE_CLIPBOARD_PATCH_START === */",
+      "/* PATCH_VERSION=4 */",
+      "/* === TAILREMOTE_CLIPBOARD_PATCH_END === */",
+    ].join("\n");
+    fs.writeFileSync(b.backup, pristine, "utf8");
+    fs.writeFileSync(b.appJs, `${pristine}\n${v4Block}\n`, "utf8");
+
+    const applied = runPatch(["--apply", "--target", b.appJs]);
+    assert.equal(applied.status, 0, applied.stderr || applied.stdout);
+    assert.match(applied.stdout, /Updated patch cleanly to v5/);
+
+    const upgraded = fs.readFileSync(b.appJs, "utf8");
+    assert.ok(upgraded.includes("/* PATCH_VERSION=5 */"), "Upgrade should install the v5 marker");
+    assert.ok(upgraded.includes("TAILREMOTE_CLIPBOARD_WATCH_START"), "Upgrade should add the watcher block");
   });
 });

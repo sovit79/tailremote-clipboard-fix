@@ -1,10 +1,14 @@
 #!/usr/bin/env node
-// TailRemote clipboard patch v4 (for current app.js, verified 2026-12-29 against installed build)
+// TailRemote clipboard patch v5 (for current app.js, verified 2026-12-29 against installed build)
 // - Patch 1: clipboard-rich messages were swallowed (returned without fetching plain text).
 //   Fix: also trigger the same GET /api/clipboard fetch path used for clipboard-text with fetch:true.
-// - Addon: always-available Clipboard toolbar button + modal (Alt+Shift+C):
+// - Addon A (v4): always-available Clipboard toolbar button + modal (Alt+Shift+C):
 //     PC -> here (GET /api/clipboard, copy to local clipboard) and here -> PC (POST /api/clipboard),
 //     plus opt-in tab-focus auto-sync (OFF by default).
+// - Addon B (v5): clipboard WATCHER - polls GET /api/clipboard (default every 3s) and shows a
+//     notification toast + toolbar badge as soon as the PC clipboard changes, so the user can decide
+//     to pull it (or not). Also detects a fresh copy on the device (navigator.clipboard.readText) and
+//     offers to push it to the PC. Never overwrites a clipboard silently (auto-pull is opt-in).
 // Safe & reversible: creates app.js.orig.bak on first apply, validates JS syntax before writing.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -13,9 +17,11 @@ import path from "node:path";
 
 const DEFAULT_TARGET = "C:\\Program Files\\TailRemote\\Web\\app.js";
 const BACKUP_SUFFIX = ".orig.bak";
-const PATCH_VERSION = 4;
+const PATCH_VERSION = 5;
 const START_MARKER = "/* === TAILREMOTE_CLIPBOARD_PATCH_START === */";
 const END_MARKER = "/* === TAILREMOTE_CLIPBOARD_PATCH_END === */";
+const WATCH_START_MARKER = "/* === TAILREMOTE_CLIPBOARD_WATCH_START === */";
+const WATCH_END_MARKER = "/* === TAILREMOTE_CLIPBOARD_WATCH_END === */";
 
 const CODE_PATCHES = [
   {
@@ -35,7 +41,7 @@ ${START_MARKER}
   window.__trClipboardPatchLoaded = true;
 
   const AUTO_SYNC_KEY = "tailremote.clipboardPatch.autoSync";
-  const MAX_LOGS = 20;
+  const MAX_LOGS = 40;
   window.__trClipLogs = window.__trClipLogs || [];
   let lastSyncedText = "";
   let lastLocalText = null;
@@ -47,8 +53,12 @@ ${START_MARKER}
   }
   window.__trClipLog = function (msg) {
     try {
+      const text = String(msg);
+      if (text === window.__trClipLastMsg) { window.__trClipRepeat = (window.__trClipRepeat || 0) + 1; return; }
+      if (window.__trClipRepeat) { window.__trClipLogs.push("   … 같은 줄 x" + (window.__trClipRepeat + 1)); window.__trClipRepeat = 0; }
+      window.__trClipLastMsg = text;
       const ts = new Date().toTimeString().slice(0, 8);
-      window.__trClipLogs.push("[" + ts + "] " + String(msg));
+      window.__trClipLogs.push("[" + ts + "] " + text);
       if (window.__trClipLogs.length > MAX_LOGS) window.__trClipLogs.splice(0, window.__trClipLogs.length - MAX_LOGS);
       renderLogs();
     } catch {}
@@ -149,7 +159,7 @@ ${START_MARKER}
     modalEl.id = "trClipModal"; modalEl.hidden = true;
     modalEl.innerHTML =
       '<div id="trClipCard" role="dialog" aria-modal="true" aria-label="Clipboard Sync">' +
-        '<div id="trClipHeader"><strong>📋 Clipboard Sync (TailRemote Patch v4)</strong>' +
+        '<div id="trClipHeader"><strong>📋 Clipboard Sync (TailRemote Patch v5)</strong>' +
         '<button type="button" id="trClipClose" aria-label="Close">×</button></div>' +
         '<textarea id="trClipTextarea" placeholder="PC에서 복사한 글이 여기에 표시됩니다. 여기에 붙여넣어 [PC로 보내기]를 눌러도 됩니다."></textarea>' +
         '<div id="trClipActions">' +
@@ -204,6 +214,12 @@ ${START_MARKER}
       setTimeout(() => { try { textareaEl?.focus({ preventScroll: true }); } catch {} }, 30);
     } else closeModal();
   }
+  window.__trClipOpenModal = function () {
+    ensureModal();
+    if (!modalEl.hidden) return;
+    modalEl.hidden = false;
+    setTimeout(() => { try { textareaEl?.focus({ preventScroll: true }); } catch {} }, 30);
+  };
   function injectToolbarButton() {
     if (document.getElementById("trClipButton")) return true;
     const toolbar = document.getElementById("toolbar");
@@ -251,6 +267,330 @@ ${START_MARKER}
 ${END_MARKER}
 `;
 
+const PATCH_ADDON_WATCH = `
+${WATCH_START_MARKER}
+/* PATCH_VERSION=${PATCH_VERSION} watch: clipboard change watcher (notify first, pull on demand) */
+;(() => {
+  if (typeof window === "undefined" || typeof document === "undefined") return;
+  if (window.__trClipWatchLoaded) return;
+  window.__trClipWatchLoaded = true;
+
+  const KEYS = {
+    host: "tailremote.clipboardPatch.watch",
+    local: "tailremote.clipboardPatch.watchLocal",
+    auto: "tailremote.clipboardPatch.autoPull",
+    poll: "tailremote.clipboardPatch.pollMs"
+  };
+  const DEFAULTS = { host: "1", local: "1", auto: "0", poll: "3000" };
+  function getPref(k) { try { const v = localStorage.getItem(KEYS[k]); return v === null || v === "" ? DEFAULTS[k] : v; } catch { return DEFAULTS[k]; } }
+  function setPref(k, v) { try { localStorage.setItem(KEYS[k], String(v)); } catch {} }
+  function log(msg) { try { if (window.__trClipLog) window.__trClipLog("[watch] " + msg); } catch {} }
+
+  const st = {
+    hostSig: null, hostText: "", hostKind: "empty",
+    pushedSig: null, pushedText: "",
+    localSig: null, localText: "",
+    pollMs: Number(getPref("poll")) || 3000,
+    checks: 0, lastCheck: "", lastErr: "", readBlocked: false, readWarned: false,
+    interacted: false, badge: false, timer: null, busy: false,
+    hostBaselineDone: false, localBaselineDone: false,
+    banner: null, bannerDir: "host", bannerText: ""
+  };
+  window.__trClipWatch = st;
+
+  function sigOf(text) {
+    const t = String(text === null || text === undefined ? "" : text);
+    let h = 5381;
+    for (let i = 0; i < t.length; i++) h = ((h * 33) ^ t.charCodeAt(i)) >>> 0;
+    return t.length + "-" + h.toString(16);
+  }
+  function oneLine(text, max) {
+    return String(text === null || text === undefined ? "" : text).replace(/[\\r\\n\\t]+/g, " ").slice(0, max || 200);
+  }
+  function fallbackCopyText(text) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text; ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;font-size:16px;";
+      document.body.appendChild(ta);
+      ta.focus({ preventScroll: true }); ta.select(); ta.setSelectionRange(0, text.length);
+      const ok = !!document.execCommand("copy");
+      ta.value = ""; ta.remove(); return ok;
+    } catch { return false; }
+  }
+  async function writeLocalClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) { try { await navigator.clipboard.writeText(text); return true; } catch {} }
+    return fallbackCopyText(text);
+  }
+  async function readHostClipboard() {
+    const res = await fetch("/api/clipboard", { method: "GET", cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    const text = data && typeof data.text === "string" ? data.text : "";
+    const kind = data && typeof data.kind === "string" ? data.kind : (text ? "text" : "empty");
+    const sig = data && typeof data.sig === "string" && data.sig ? data.sig : (text ? sigOf(text) : "empty");
+    return { kind: kind, text: text, sig: sig };
+  }
+  async function pushToHost(text) {
+    const res = await fetch("/api/clipboard", {
+      method: "POST", cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: String(text) })
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    st.pushedSig = sigOf(text); st.pushedText = String(text);
+    st.localSig = sigOf(text); st.localText = String(text);
+    st.hostSig = null;
+    setTimeout(() => { void syncHostBaseline(); }, 400);
+    setBadge(false);
+    return true;
+  }
+  async function syncHostBaseline() {
+    try {
+      const cur = await readHostClipboard();
+      if (cur && cur.sig) { st.hostSig = cur.sig; st.hostText = cur.text; st.hostKind = cur.kind; st.hostBaselineDone = true; updateStatusLine(); }
+    } catch {}
+  }
+
+  async function checkHost(force) {
+    if (!force && getPref("host") !== "1") return;
+    if (document.hidden && !force) return;
+    if (st.busy) return;
+    st.busy = true;
+    try {
+      const cur = await readHostClipboard();
+      st.checks++; st.lastCheck = new Date().toTimeString().slice(0, 8); st.lastErr = "";
+      updateStatusLine();
+      if (!cur.sig || cur.kind === "empty") {
+        st.hostKind = "empty"; st.hostSig = "empty";
+        if (!st.hostBaselineDone) { st.hostBaselineDone = true; log("baseline: PC clipboard is empty"); }
+        return;
+      }
+      if (cur.sig === st.hostSig) return;
+      const first = !st.hostBaselineDone;
+      st.hostBaselineDone = true;
+      st.hostSig = cur.sig; st.hostText = cur.text; st.hostKind = cur.kind;
+      if (first) { log("baseline PC clipboard kind=" + cur.kind + " len=" + cur.text.length); return; }
+      if (cur.sig === st.pushedSig || (st.pushedText && cur.text === st.pushedText)) { log("own push echoed back - no notice"); return; }
+      if (cur.text) {
+        if (getPref("auto") === "1") {
+          const ok = await writeLocalClipboard(cur.text);
+          st.localSig = sigOf(cur.text); st.localText = cur.text;
+          showBanner("host", ok ? "PC 복사 내용을 자동으로 가져왔습니다" : "PC에서 복사했습니다 (자동 가져오기 실패)", cur.text);
+          log("PC clipboard change len=" + cur.text.length + " autoPull=" + ok);
+        } else {
+          showBanner("host", "PC에서 복사했습니다 — 가져올까요?", cur.text);
+          log("PC clipboard change len=" + cur.text.length);
+        }
+        fillTextarea(cur.text);
+      } else {
+        showBanner("host", "PC에서 클립보드 항목(" + cur.kind + ")을 복사했습니다", "");
+        log("PC clipboard change kind=" + cur.kind);
+      }
+      setBadge(true);
+    } catch (e) {
+      st.lastErr = "PC 조회 실패: " + (e && e.message ? e.message : e);
+      log(st.lastErr);
+      updateStatusLine();
+    } finally { st.busy = false; }
+  }
+
+  async function checkDevice(force) {
+    if (!force && getPref("local") !== "1") return;
+    if (document.hidden) return;
+    if (!st.interacted && !force) return;
+    if (st.readBlocked && !force) return;
+    if (!navigator.clipboard || !navigator.clipboard.readText) { warnReadOnce("이 브라우저는 클립보드 읽기를 지원하지 않습니다"); return; }
+    try {
+      const t = await navigator.clipboard.readText();
+      st.readWarned = false;
+      if (!t) { if (!st.localBaselineDone) { st.localBaselineDone = true; log("baseline: device clipboard is empty"); } return; }
+      const sig = sigOf(t);
+      if (sig === st.hostSig || sig === st.pushedSig) { st.localSig = sig; st.localText = t; st.localBaselineDone = true; return; }
+      if (sig === st.localSig) return;
+      const first = !st.localBaselineDone;
+      st.localSig = sig; st.localText = t; st.localBaselineDone = true;
+      if (first) { log("baseline device clipboard len=" + t.length); return; }
+      showBanner("local", "이 기기에서 복사했습니다 — PC로 보낼까요?", t);
+      setBadge(true);
+      log("device clipboard change len=" + t.length);
+    } catch (e) {
+      const name = e && e.name ? e.name : String(e);
+      if (name === "NotAllowedError" || name === "SecurityError") st.readBlocked = true;
+      warnReadOnce("기기 클립보드 읽기 불가(" + name + ") — 붙여넣기 후 [PC로 보내기]를 쓰세요");
+    }
+  }
+  function warnReadOnce(msg) { if (st.readWarned) return; st.readWarned = true; st.lastErr = msg; log(msg); updateStatusLine(); }
+
+  function fillTextarea(text) {
+    try { const ta = document.getElementById("trClipTextarea"); if (ta && !ta.value) ta.value = text; } catch {}
+  }
+
+  let bannerTimer = null;
+  function bannerTimeout(ms) { if (bannerTimer) clearTimeout(bannerTimer); bannerTimer = setTimeout(hideBanner, ms); }
+  function hideBanner() { if (st.banner) st.banner.hidden = true; if (bannerTimer) clearTimeout(bannerTimer); }
+  function ensureBanner() {
+    if (st.banner) return st.banner;
+    const style = document.createElement("style");
+    style.textContent = [
+      "#trClipToast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(94px + env(safe-area-inset-bottom, 0px));z-index:99998;width:min(520px,calc(100% - 12px));box-sizing:border-box;background:rgba(20,23,31,.98);color:#f4f4f5;border:1px solid rgba(255,255,255,.2);border-radius:14px;padding:12px 14px;box-shadow:0 18px 48px rgba(0,0,0,.6);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}",
+      "#trClipToast[hidden]{display:none!important}",
+      "#trClipToast .trcTtl{font-size:15px;font-weight:700;margin-bottom:6px;line-height:1.3}",
+      "#trClipToast .trcPv{font-size:13.5px;line-height:1.4;color:#e4e7eb;background:#0b0d12;border:1px solid rgba(255,255,255,.12);border-radius:10px;padding:8px 10px;max-height:88px;overflow:hidden;white-space:pre-wrap;word-break:break-word}",
+      "#trClipToast .trcNote{font-size:12.5px;color:#a1a1aa;margin-top:6px;min-height:15px}",
+      "#trClipToast .trcActs{display:flex;gap:8px;margin-top:10px}",
+      "#trClipToast button{padding:11px 12px;min-height:42px;border-radius:10px;border:1px solid rgba(255,255,255,.16);background:#2563eb;color:#fff;font-size:14px;font-weight:700;cursor:pointer}",
+      "#trClipToast button[hidden]{display:none!important}",
+      "#trClipToast button.trcSec{background:#27272a;color:#f4f4f5;flex:0 0 auto;font-weight:600}",
+      "#trClipToast #trClipToastDo{flex:1 1 auto}",
+      "#trClipToast .trcDot{position:absolute;top:2px;right:2px;width:9px;height:9px;border-radius:50%;background:#ef4444;box-shadow:0 0 0 2px rgba(0,0,0,.4)}",
+      "#trClipButton{position:relative}"
+    ].join("\\n");
+    document.head.appendChild(style);
+    const el = document.createElement("div");
+    el.id = "trClipToast"; el.hidden = true;
+    el.innerHTML =
+      '<div class="trcTtl" id="trClipToastTitle"></div>' +
+      '<div class="trcPv" id="trClipToastText"></div>' +
+      '<div class="trcNote" id="trClipToastNote"></div>' +
+      '<div class="trcActs">' +
+        '<button type="button" id="trClipToastDo"></button>' +
+        '<button type="button" class="trcSec" id="trClipToastOpen">📋 열기</button>' +
+        '<button type="button" class="trcSec" id="trClipToastClose" aria-label="닫기">✕</button>' +
+      '</div>';
+    document.body.appendChild(el);
+    el.querySelector("#trClipToastClose").addEventListener("click", () => { hideBanner(); });
+    el.querySelector("#trClipToastOpen").addEventListener("click", () => { hideBanner(); openModal(); });
+    el.querySelector("#trClipToastDo").addEventListener("click", async () => {
+      const btn = el.querySelector("#trClipToastDo");
+      const note = el.querySelector("#trClipToastNote");
+      btn.disabled = true;
+      try {
+        if (st.bannerDir === "host") {
+          const text = st.bannerText || st.hostText;
+          if (!text) { note.textContent = "텍스트가 없는 항목(파일/이미지)입니다 — PC에서 Ctrl+V로 붙여넣으세요."; return; }
+          const ok = await writeLocalClipboard(text);
+          st.localSig = sigOf(text); st.localText = text;
+          note.textContent = ok ? "✅ 이 기기 클립보드에 복사했습니다." : "⚠️ 자동 복사 실패 — [📋 열기]에서 길게 눌러 복사하세요.";
+          setBadge(false);
+        } else {
+          await pushToHost(st.bannerText || st.localText);
+          note.textContent = "✅ PC로 보냈습니다 — PC에서 Ctrl+V 하세요.";
+        }
+        bannerTimeout(2000);
+      } catch (e) {
+        note.textContent = "⚠️ 실패: " + (e && e.message ? e.message : e);
+      } finally { btn.disabled = false; }
+    });
+    st.banner = el;
+    return el;
+  }
+  function openModal() { try { if (window.__trClipOpenModal) window.__trClipOpenModal(); } catch {} }
+  function showBanner(dir, title, text) {
+    const el = ensureBanner();
+    st.bannerDir = dir; st.bannerText = text || "";
+    el.querySelector("#trClipToastTitle").textContent = (dir === "host" ? "📋 " : "📱 ") + title;
+    el.querySelector("#trClipToastText").textContent = text ? oneLine(text, 220) : "(텍스트 없음)";
+    el.querySelector("#trClipToastNote").textContent = "";
+    const doBtn = el.querySelector("#trClipToastDo");
+    doBtn.hidden = false;
+    doBtn.textContent = dir === "host" ? "⬇️ 가져오기" : "⬆️ PC로 보내기";
+    doBtn.style.background = dir === "host" ? "#2563eb" : "#15803d";
+    el.hidden = false;
+    bannerTimeout(30000);
+  }
+
+  function setBadge(on) {
+    st.badge = !!on;
+    const btn = document.getElementById("trClipButton");
+    if (!btn) return;
+    let dot = btn.querySelector(".trcDot");
+    if (!dot) { dot = document.createElement("span"); dot.className = "trcDot"; btn.appendChild(dot); }
+    dot.style.display = on ? "block" : "none";
+  }
+  function updateStatusLine() {
+    const el = document.getElementById("trClipWatchState");
+    if (!el) return;
+    let s = "마지막 확인 " + (st.lastCheck || "—") + " · " + st.checks + "회";
+    if (st.hostText) s += " · PC: " + oneLine(st.hostText, 28);
+    if (st.lastErr) s += " · " + st.lastErr;
+    el.textContent = s;
+  }
+  function injectSettings() {
+    const card = document.getElementById("trClipCard");
+    if (!card) return false;
+    if (card.querySelector("#trClipWatchBox")) { updateStatusLine(); return true; }
+    const box = document.createElement("div");
+    box.id = "trClipWatchBox";
+    box.style.cssText = "margin-top:10px;border-top:1px solid rgba(255,255,255,.1);padding-top:8px;font-size:12px;color:#a1a1aa;display:flex;flex-direction:column;gap:7px";
+    box.innerHTML =
+      '<div style="color:#f4f4f5;font-weight:700">🔔 자동 감지 — 복사하면 바로 알려줍니다</div>' +
+      '<label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="trClipWatchHostPref"> PC에서 복사하면 알림 표시</label>' +
+      '<label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="trClipWatchLocalPref"> 이 기기에서 복사하면 알림 표시</label>' +
+      '<label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="trClipWatchAutoPref"> PC 복사 내용을 자동으로 가져오기(이 기기 클립보드에 복사)</label>' +
+      '<label style="display:flex;gap:6px;align-items:center;cursor:pointer">확인 주기 <select id="trClipWatchPollPref" style="background:#0b0d12;color:#f4f4f5;border:1px solid rgba(255,255,255,.16);border-radius:6px;padding:3px 6px">' +
+        '<option value="2000">2초</option><option value="3000">3초</option><option value="5000">5초</option><option value="10000">10초</option>' +
+      '</select></label>' +
+      '<div style="display:flex;gap:8px;align-items:center"><button type="button" id="trClipWatchNow" class="trClipBtn secondary" style="flex:0 0 auto;padding:6px 10px;font-size:12px">지금 확인</button><span id="trClipWatchState"></span></div>';
+    const anchor = card.querySelector("#trClipDiagWrap");
+    card.insertBefore(box, anchor || null);
+    const hostPref = box.querySelector("#trClipWatchHostPref");
+    const localPref = box.querySelector("#trClipWatchLocalPref");
+    const autoPref = box.querySelector("#trClipWatchAutoPref");
+    const pollPref = box.querySelector("#trClipWatchPollPref");
+    hostPref.checked = getPref("host") === "1";
+    localPref.checked = getPref("local") === "1";
+    autoPref.checked = getPref("auto") === "1";
+    pollPref.value = String(st.pollMs);
+    hostPref.addEventListener("change", () => { setPref("host", hostPref.checked ? "1" : "0"); if (hostPref.checked) void checkHost(true); });
+    localPref.addEventListener("change", () => { setPref("local", localPref.checked ? "1" : "0"); if (localPref.checked) { st.interacted = true; st.readBlocked = false; void checkDevice(true); } });
+    autoPref.addEventListener("change", () => { setPref("auto", autoPref.checked ? "1" : "0"); });
+    pollPref.addEventListener("change", () => { st.pollMs = Number(pollPref.value) || 3000; setPref("poll", st.pollMs); schedule(); log("poll interval = " + st.pollMs + "ms"); });
+    box.querySelector("#trClipWatchNow").addEventListener("click", () => { st.interacted = true; st.readBlocked = false; void checkHost(true); void checkDevice(true); });
+    updateStatusLine();
+    return true;
+  }
+  let modalObs = null;
+  function attachModalObserver() {
+    const modal = document.getElementById("trClipModal");
+    if (!modal || modalObs) return;
+    modalObs = new MutationObserver(() => { if (!modal.hidden) setBadge(false); });
+    modalObs.observe(modal, { attributes: true, attributeFilter: ["hidden"] });
+  }
+  function pump() { injectSettings(); attachModalObserver(); if (st.badge) setBadge(true); }
+  const bodyObs = new MutationObserver(() => { pump(); });
+  if (document.body) bodyObs.observe(document.body, { childList: true });
+
+  function schedule() {
+    if (st.timer) clearTimeout(st.timer);
+    const ms = Math.max(1000, Math.min(15000, Number(st.pollMs) || 3000));
+    st.timer = setTimeout(() => {
+      void checkHost(false).catch(() => {});
+      void checkDevice(false).catch(() => {});
+      schedule();
+    }, ms);
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) { void checkHost(false).catch(() => {}); void checkDevice(false).catch(() => {}); }
+  });
+  window.addEventListener("focus", () => { void checkDevice(false).catch(() => {}); });
+  window.addEventListener("pointerdown", () => { if (!st.interacted) { st.interacted = true; void checkDevice(false).catch(() => {}); } }, { capture: true, passive: true });
+  window.addEventListener("keydown", (ev) => { if (ev.altKey && ev.shiftKey && ev.code === "KeyC") setBadge(false); });
+  window.addEventListener("load", () => { pump(); void checkHost(true).catch(() => {}); });
+
+  window.__trClipWatchCheck = function (force) { const f = force !== false; void checkHost(f).catch(() => {}); void checkDevice(f).catch(() => {}); };
+  window.__trClipWatchPush = pushToHost;
+  window.__trClipWatchHideBanner = hideBanner;
+  window.__trClipWatchShowBanner = showBanner;
+  window.__trClipWatchToast = () => st.banner;
+  log("watcher armed (poll=" + st.pollMs + "ms, host=" + getPref("host") + ", local=" + getPref("local") + ", autoPull=" + getPref("auto") + ")");
+  pump();
+  schedule();
+})();
+${WATCH_END_MARKER}
+`;
+
 function parseArgs(argv) {
   let mode = "check";
   let target = DEFAULT_TARGET;
@@ -291,6 +631,7 @@ function applyPatches(source) {
   }
   if (!out.endsWith("\n")) out += "\n";
   out += PATCH_ADDON;
+  out += PATCH_ADDON_WATCH;
   return out;
 }
 function handleWriteError(err, target) {
@@ -337,7 +678,7 @@ function main() {
       console.log(`${patch.name}: ${count} match(es)`);
       if (count !== 1) ok = false;
     }
-    console.log(`Addon (Clipboard toolbar modal v${PATCH_VERSION} + diagnostics + opt-in auto-sync): ready to append`);
+    console.log(`Addon A (Clipboard toolbar modal v${PATCH_VERSION}) + Addon B (clipboard change watcher/notifier v${PATCH_VERSION}): ready to append`);
     if (!ok) { console.error("Status: INCOMPATIBLE (unexpected target signature count)"); process.exit(1); }
     console.log("Status: READY TO PATCH");
     return;
@@ -355,7 +696,7 @@ function main() {
       try {
         fs.writeFileSync(target, updated, "utf8");
         console.log(`Updated patch cleanly to v${PATCH_VERSION} from backup: ${target}`);
-        console.log("Hard-refresh (Ctrl+Shift+R / Cmd+Shift+R) your TailRemote browser tab to load v4.");
+        console.log(`Hard-refresh (Ctrl+Shift+R / Cmd+Shift+R) your TailRemote browser tab to load v${PATCH_VERSION}.`);
       } catch (err) { handleWriteError(err, target); }
       return;
     }
