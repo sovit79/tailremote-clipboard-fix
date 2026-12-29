@@ -1,3 +1,52 @@
+# TailRemote Clipboard Patch
+
+**Bidirectional clipboard sync for [TailRemote](https://tailremote.com) — copy on the host PC, paste in your browser; type/paste here, send it to the host PC — one click, anytime.**
+
+TailRemote's built-in clipboard sync drops rich/clipboard content (copied from Chrome, VS Code, Antigravity, etc.) and gives you no manual way to re-sync. This small, safe, reversible patch fixes that and adds a persistent **📋 Clipboard** toolbar button (shortcut: `Alt+Shift+C`) with a modal for manual two-way sync:
+
+- **⬇️ Host PC → here**: fetch the host clipboard (`GET /api/clipboard`), show it in the modal, and copy it to your local clipboard (with an `execCommand` fallback for Safari/iOS/Firefox/HTTP).
+- **⬆️ Here → host PC**: send modal/local text to the host (`POST /api/clipboard`), then paste on the PC with `Ctrl+V`.
+- **Rich-copy fix**: `clipboard-rich` messages are no longer swallowed — plain text is fetched from the host.
+- **Optional tab-focus auto-sync** (off by default) and a built-in diagnostic log for `/api/clipboard` requests.
+
+> v4 targets the 2026-12-29 TailRemote build (`app.js`, 183,595 bytes). The older v3 patch no longer matches newer builds.
+
+## Install
+
+Run PowerShell **as Administrator**:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "d:\github\tailremote-clipboard-fix\apply-patch.ps1"
+```
+
+- The original is backed up to `C:\Program Files\TailRemote\Web\app.js.orig.bak`.
+- JavaScript syntax is validated before anything is overwritten.
+- Afterwards, hard-refresh your TailRemote tab (`Ctrl+Shift+R` / `Cmd+Shift+R`).
+
+After a TailRemote update, `app.js` may be overwritten. Re-check compatibility first:
+
+```powershell
+node "d:\github\tailremote-clipboard-fix\patch-tailremote.mjs" --check
+```
+
+`READY TO PATCH` means this patch fits your build; anything else means the patch signatures need updating for the new build.
+
+## Uninstall / restore
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "d:\github\tailremote-clipboard-fix\restore-patch.ps1"
+```
+
+Restores the backup byte-for-byte.
+
+## Test
+
+```bash
+node --test test/patch.test.mjs
+```
+
+---
+
 # TailRemote 클립보드 복사·붙여넣기 패치 (v4)
 
 이 폴더는 `C:\Program Files\TailRemote\Web\app.js`의 클립보드 동기화 버그를 고치고, 언제든 1클릭으로 복사·붙여넣기를 동기화할 수 있는 **`📋 Clipboard` 툴바 버튼 + 모달 + 탭 전환 자동 동기화** 기능을 추가하는 안전·가역 패치입니다.
