@@ -38,17 +38,17 @@ function pristineInto(dest) {
   try { fs.chmodSync(dest, 0o644); } catch {}
 }
 function mkTarget() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tailremote-patch-v5-test-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tailremote-patch-v6-test-"));
   const appJs = path.join(dir, "app.js");
   return { dir, appJs, backup: `${appJs}.orig.bak` };
 }
 
-describe("TailRemote clipboard patch v5", () => {
+describe("TailRemote clipboard patch v6", () => {
   const a = mkTarget();
   const b = mkTarget();
   after(() => { fs.rmSync(a.dir, { recursive: true, force: true }); fs.rmSync(b.dir, { recursive: true, force: true }); });
 
-  it("applies v5 cleanly (rich fix + modal + watcher), validates syntax, stays idempotent, restores byte-identically", () => {
+  it("applies v6 cleanly (rich fix + modal + automatic watcher), validates syntax, stays idempotent, restores byte-identically", () => {
     pristineInto(a.appJs);
     const baseHash = sha256(a.appJs);
 
@@ -68,18 +68,29 @@ describe("TailRemote clipboard patch v5", () => {
     );
     assert.ok(!patched.includes('if("clipboard-rich"===e.type)return void N({clearEchoes:!0});'),
       "Old swallowing line must be gone");
-    assert.ok(patched.includes("/* PATCH_VERSION=5 */"), "Addon version marker should be v5");
+    assert.ok(patched.includes("/* PATCH_VERSION=6 */"), "Addon version marker should be v6");
     assert.ok(patched.includes("trClipPull") && patched.includes("trClipPush"), "Both-direction buttons should exist");
     assert.ok(patched.includes("Alt+Shift+C") || patched.includes('ev.code === "KeyC"'), "Alt+Shift+C shortcut should exist");
     assert.equal((patched.match(/TAILREMOTE_CLIPBOARD_PATCH_START/g) || []).length, 1, "Modal addon marker exactly once");
 
-    // v5 clipboard watcher (notify-on-change) block
+    // v5/v6 clipboard watcher block
     assert.equal((patched.match(/TAILREMOTE_CLIPBOARD_WATCH_START/g) || []).length, 1, "Watcher marker exactly once");
     assert.ok(patched.includes('/api/clipboard", { method: "GET", cache: "no-store" }'), "Watcher polls GET /api/clipboard");
     assert.ok(patched.includes("tailremote.clipboardPatch.watch"), "Watcher prefs should be persisted");
     assert.ok(patched.includes("trClipToast") && patched.includes("trClipWatchBox"), "Notification toast + settings box should exist");
     assert.ok(patched.includes("__trClipWatchCheck") && patched.includes("__trClipWatchPush"), "Watcher should expose test hooks");
     assert.ok(patched.includes("hostBaselineDone") && patched.includes("localBaselineDone"), "Baseline flags: an empty->content change must still notify");
+
+    // v6: fully automatic both ways, on by default, legacy auto-sync retired
+    assert.ok(patched.includes("tailremote.clipboardPatch.autoPush"), "v6 autoPush pref should exist");
+    assert.ok(
+      patched.includes('const DEFAULTS = { host: "1", local: "1", auto: "1", autoPush: "1", poll: "3000" };'),
+      "v6 defaults must be automatic ON (autoPull/autoPush)"
+    );
+    assert.ok(patched.includes("autoPull=ok") && patched.includes("autoPush=ok"), "v6 automatic write/push log paths should exist");
+    assert.ok(patched.includes("baseline auto-pull="), "v6 should auto-pull the clipboard that is already on the host at load");
+    assert.ok(patched.includes("tailremote.clipboardPatch.autoSync") && patched.includes('"trClipAuto"'), "Legacy tab-focus auto-sync should be retired/hidden");
+    assert.ok(patched.includes("trClipWatchPushPref"), "Modal should offer the autoPush toggle");
 
     const tmpMjs = path.join(a.dir, "app.check.mjs");
     fs.copyFileSync(a.appJs, tmpMjs);
@@ -93,30 +104,31 @@ describe("TailRemote clipboard patch v5", () => {
 
     const check2 = runPatch(["--check", "--target", a.appJs]);
     assert.equal(check2.status, 0, check2.stderr || check2.stdout);
-    assert.match(check2.stdout, /ALREADY PATCHED \(v5\)/);
+    assert.match(check2.stdout, /ALREADY PATCHED \(v6\)/);
 
     const restore = runPatch(["--restore", "--target", a.appJs]);
     assert.equal(restore.status, 0, restore.stderr || restore.stdout);
     assert.equal(sha256(a.appJs), baseHash, "Restored file must match original byte-for-byte");
   });
 
-  it("upgrades an installed v4 patch to v5 from the pristine backup", () => {
+  it("upgrades an installed older patch (v4/v5) to v6 from the pristine backup", () => {
     pristineInto(b.appJs);
     const pristine = fs.readFileSync(b.appJs, "utf8");
-    const v4Block = [
+    const v5Block = [
       "/* === TAILREMOTE_CLIPBOARD_PATCH_START === */",
-      "/* PATCH_VERSION=4 */",
+      "/* PATCH_VERSION=5 */",
       "/* === TAILREMOTE_CLIPBOARD_PATCH_END === */",
     ].join("\n");
     fs.writeFileSync(b.backup, pristine, "utf8");
-    fs.writeFileSync(b.appJs, `${pristine}\n${v4Block}\n`, "utf8");
+    fs.writeFileSync(b.appJs, `${pristine}\n${v5Block}\n`, "utf8");
 
     const applied = runPatch(["--apply", "--target", b.appJs]);
     assert.equal(applied.status, 0, applied.stderr || applied.stdout);
-    assert.match(applied.stdout, /Updated patch cleanly to v5/);
+    assert.match(applied.stdout, /Updated patch cleanly to v6/);
 
     const upgraded = fs.readFileSync(b.appJs, "utf8");
-    assert.ok(upgraded.includes("/* PATCH_VERSION=5 */"), "Upgrade should install the v5 marker");
+    assert.ok(upgraded.includes("/* PATCH_VERSION=6 */"), "Upgrade should install the v6 marker");
     assert.ok(upgraded.includes("TAILREMOTE_CLIPBOARD_WATCH_START"), "Upgrade should add the watcher block");
+    assert.ok(upgraded.includes("autoPush"), "Upgrade should add automatic push");
   });
 });

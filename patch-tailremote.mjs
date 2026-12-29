@@ -1,14 +1,14 @@
 #!/usr/bin/env node
-// TailRemote clipboard patch v5 (for current app.js, verified 2026-12-29 against installed build)
+// TailRemote clipboard patch v6 (for current app.js, verified 2026-12-29 against installed build)
 // - Patch 1: clipboard-rich messages were swallowed (returned without fetching plain text).
 //   Fix: also trigger the same GET /api/clipboard fetch path used for clipboard-text with fetch:true.
-// - Addon A (v4): always-available Clipboard toolbar button + modal (Alt+Shift+C):
-//     PC -> here (GET /api/clipboard, copy to local clipboard) and here -> PC (POST /api/clipboard),
-//     plus opt-in tab-focus auto-sync (OFF by default).
-// - Addon B (v5): clipboard WATCHER - polls GET /api/clipboard (default every 3s) and shows a
-//     notification toast + toolbar badge as soon as the PC clipboard changes, so the user can decide
-//     to pull it (or not). Also detects a fresh copy on the device (navigator.clipboard.readText) and
-//     offers to push it to the PC. Never overwrites a clipboard silently (auto-pull is opt-in).
+// - Addon A (v4): always-available Clipboard toolbar button + modal (Alt+Shift+C) for manual pull/push
+//   plus diagnostics. Its tab-focus auto-sync is retired in v6 (the watcher's autoPush replaces it).
+// - Addon B (v5+): clipboard WATCHER - polls GET /api/clipboard (default every 3s).
+//   v6 default is FULLY AUTOMATIC both ways: a copy on the PC lands in this device's clipboard
+//   (autoPull, default ON) and a copy on this device is pushed to the PC (autoPush, default ON), so no
+//   button press is needed. The toast is passive feedback; an action button appears only when the
+//   automatic write/push is blocked. Both toggles can be switched off in the modal.
 // Safe & reversible: creates app.js.orig.bak on first apply, validates JS syntax before writing.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -17,7 +17,7 @@ import path from "node:path";
 
 const DEFAULT_TARGET = "C:\\Program Files\\TailRemote\\Web\\app.js";
 const BACKUP_SUFFIX = ".orig.bak";
-const PATCH_VERSION = 5;
+const PATCH_VERSION = 6;
 const START_MARKER = "/* === TAILREMOTE_CLIPBOARD_PATCH_START === */";
 const END_MARKER = "/* === TAILREMOTE_CLIPBOARD_PATCH_END === */";
 const WATCH_START_MARKER = "/* === TAILREMOTE_CLIPBOARD_WATCH_START === */";
@@ -159,7 +159,7 @@ ${START_MARKER}
     modalEl.id = "trClipModal"; modalEl.hidden = true;
     modalEl.innerHTML =
       '<div id="trClipCard" role="dialog" aria-modal="true" aria-label="Clipboard Sync">' +
-        '<div id="trClipHeader"><strong>📋 Clipboard Sync (TailRemote Patch v5)</strong>' +
+        '<div id="trClipHeader"><strong>📋 Clipboard Sync (TailRemote Patch v${PATCH_VERSION})</strong>' +
         '<button type="button" id="trClipClose" aria-label="Close">×</button></div>' +
         '<textarea id="trClipTextarea" placeholder="PC에서 복사한 글이 여기에 표시됩니다. 여기에 붙여넣어 [PC로 보내기]를 눌러도 됩니다."></textarea>' +
         '<div id="trClipActions">' +
@@ -279,11 +279,14 @@ ${WATCH_START_MARKER}
     host: "tailremote.clipboardPatch.watch",
     local: "tailremote.clipboardPatch.watchLocal",
     auto: "tailremote.clipboardPatch.autoPull",
+    autoPush: "tailremote.clipboardPatch.autoPush",
     poll: "tailremote.clipboardPatch.pollMs"
   };
-  const DEFAULTS = { host: "1", local: "1", auto: "0", poll: "3000" };
+  const DEFAULTS = { host: "1", local: "1", auto: "1", autoPush: "1", poll: "3000" };
   function getPref(k) { try { const v = localStorage.getItem(KEYS[k]); return v === null || v === "" ? DEFAULTS[k] : v; } catch { return DEFAULTS[k]; } }
   function setPref(k, v) { try { localStorage.setItem(KEYS[k], String(v)); } catch {} }
+  // v6: the old v4 "tab-focus auto-sync" is superseded by the watcher's autoPush (one code path, no double push).
+  try { if (localStorage.getItem("tailremote.clipboardPatch.autoSync") === "1") localStorage.setItem("tailremote.clipboardPatch.autoSync", "0"); } catch {}
   function log(msg) { try { if (window.__trClipLog) window.__trClipLog("[watch] " + msg); } catch {} }
 
   const st = {
@@ -370,24 +373,40 @@ ${WATCH_START_MARKER}
       const first = !st.hostBaselineDone;
       st.hostBaselineDone = true;
       st.hostSig = cur.sig; st.hostText = cur.text; st.hostKind = cur.kind;
-      if (first) { log("baseline PC clipboard kind=" + cur.kind + " len=" + cur.text.length); return; }
-      if (cur.sig === st.pushedSig || (st.pushedText && cur.text === st.pushedText)) { log("own push echoed back - no notice"); return; }
+      if (first) {
+        log("baseline PC clipboard kind=" + cur.kind + " len=" + cur.text.length);
+        if (cur.text && getPref("auto") === "1") {
+          const ok = await writeLocalClipboard(cur.text);
+          if (ok) { st.localSig = sigOf(cur.text); st.localText = cur.text; }
+          log("baseline auto-pull=" + (ok ? "ok" : "blocked"));
+        }
+        return;
+      }
+      if (cur.sig === st.pushedSig || (st.pushedText && cur.text === st.pushedText) || (st.localText && cur.text === st.localText)) { log("own push echoed back - no notice"); return; }
       if (cur.text) {
         if (getPref("auto") === "1") {
           const ok = await writeLocalClipboard(cur.text);
-          st.localSig = sigOf(cur.text); st.localText = cur.text;
-          showBanner("host", ok ? "PC 복사 내용을 자동으로 가져왔습니다" : "PC에서 복사했습니다 (자동 가져오기 실패)", cur.text);
-          log("PC clipboard change len=" + cur.text.length + " autoPull=" + ok);
+          if (ok) {
+            st.localSig = sigOf(cur.text); st.localText = cur.text;
+            showBanner("host", "PC 복사 내용을 이 기기 클립보드에 넣었습니다 — 여기서 Ctrl+V", cur.text, false);
+            setBadge(false);
+            log("PC clipboard change len=" + cur.text.length + " autoPull=ok");
+          } else {
+            showBanner("host", "PC에서 복사했습니다 — 자동 복사가 막혀 아래 버튼을 누르세요", cur.text, true);
+            setBadge(true);
+            log("PC clipboard change len=" + cur.text.length + " autoPull=blocked");
+          }
         } else {
-          showBanner("host", "PC에서 복사했습니다 — 가져올까요?", cur.text);
+          showBanner("host", "PC에서 복사했습니다 — 가져올까요?", cur.text, true);
+          setBadge(true);
           log("PC clipboard change len=" + cur.text.length);
         }
         fillTextarea(cur.text);
       } else {
-        showBanner("host", "PC에서 클립보드 항목(" + cur.kind + ")을 복사했습니다", "");
+        showBanner("host", "PC에서 클립보드 항목(" + cur.kind + ")을 복사했습니다", "", true);
+        setBadge(true);
         log("PC clipboard change kind=" + cur.kind);
       }
-      setBadge(true);
     } catch (e) {
       st.lastErr = "PC 조회 실패: " + (e && e.message ? e.message : e);
       log(st.lastErr);
@@ -411,9 +430,21 @@ ${WATCH_START_MARKER}
       const first = !st.localBaselineDone;
       st.localSig = sig; st.localText = t; st.localBaselineDone = true;
       if (first) { log("baseline device clipboard len=" + t.length); return; }
-      showBanner("local", "이 기기에서 복사했습니다 — PC로 보낼까요?", t);
-      setBadge(true);
-      log("device clipboard change len=" + t.length);
+      if (getPref("autoPush") === "1") {
+        try {
+          await pushToHost(t);
+          showBanner("local", "이 기기 복사 내용을 PC 클립보드에 넣었습니다 — PC에서 Ctrl+V", t, false);
+          log("device clipboard change len=" + t.length + " autoPush=ok");
+        } catch (err) {
+          showBanner("local", "이 기기에서 복사했습니다 — PC로 보낼까요?", t, true);
+          setBadge(true);
+          log("device clipboard change len=" + t.length + " autoPush failed: " + (err && err.message ? err.message : err));
+        }
+      } else {
+        showBanner("local", "이 기기에서 복사했습니다 — PC로 보낼까요?", t, true);
+        setBadge(true);
+        log("device clipboard change len=" + t.length);
+      }
     } catch (e) {
       const name = e && e.name ? e.name : String(e);
       if (name === "NotAllowedError" || name === "SecurityError") st.readBlocked = true;
@@ -486,18 +517,19 @@ ${WATCH_START_MARKER}
     return el;
   }
   function openModal() { try { if (window.__trClipOpenModal) window.__trClipOpenModal(); } catch {} }
-  function showBanner(dir, title, text) {
+  function showBanner(dir, title, text, showAction) {
     const el = ensureBanner();
+    const actionable = showAction !== false;
     st.bannerDir = dir; st.bannerText = text || "";
     el.querySelector("#trClipToastTitle").textContent = (dir === "host" ? "📋 " : "📱 ") + title;
     el.querySelector("#trClipToastText").textContent = text ? oneLine(text, 220) : "(텍스트 없음)";
     el.querySelector("#trClipToastNote").textContent = "";
     const doBtn = el.querySelector("#trClipToastDo");
-    doBtn.hidden = false;
+    doBtn.hidden = !actionable;
     doBtn.textContent = dir === "host" ? "⬇️ 가져오기" : "⬆️ PC로 보내기";
     doBtn.style.background = dir === "host" ? "#2563eb" : "#15803d";
     el.hidden = false;
-    bannerTimeout(30000);
+    bannerTimeout(actionable ? 30000 : 6000);
   }
 
   function setBadge(on) {
@@ -524,27 +556,34 @@ ${WATCH_START_MARKER}
     box.id = "trClipWatchBox";
     box.style.cssText = "margin-top:10px;border-top:1px solid rgba(255,255,255,.1);padding-top:8px;font-size:12px;color:#a1a1aa;display:flex;flex-direction:column;gap:7px";
     box.innerHTML =
-      '<div style="color:#f4f4f5;font-weight:700">🔔 자동 감지 — 복사하면 바로 알려줍니다</div>' +
-      '<label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="trClipWatchHostPref"> PC에서 복사하면 알림 표시</label>' +
-      '<label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="trClipWatchLocalPref"> 이 기기에서 복사하면 알림 표시</label>' +
-      '<label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="trClipWatchAutoPref"> PC 복사 내용을 자동으로 가져오기(이 기기 클립보드에 복사)</label>' +
+      '<div style="color:#f4f4f5;font-weight:700">🔔 자동 감지·자동 복사 — 복사하면 알아서 들어갑니다</div>' +
+      '<label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="trClipWatchHostPref"> PC에서 복사 감지</label>' +
+      '<label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="trClipWatchAutoPref"> PC에서 복사한 내용을 이 기기 클립보드에 자동으로 넣기 (기본 ON → 버튼 누를 필요 없음)</label>' +
+      '<label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="trClipWatchLocalPref"> 이 기기에서 복사 감지</label>' +
+      '<label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="trClipWatchPushPref"> 이 기기에서 복사한 내용을 PC 클립보드에 자동으로 넣기 (기본 ON)</label>' +
       '<label style="display:flex;gap:6px;align-items:center;cursor:pointer">확인 주기 <select id="trClipWatchPollPref" style="background:#0b0d12;color:#f4f4f5;border:1px solid rgba(255,255,255,.16);border-radius:6px;padding:3px 6px">' +
         '<option value="2000">2초</option><option value="3000">3초</option><option value="5000">5초</option><option value="10000">10초</option>' +
       '</select></label>' +
       '<div style="display:flex;gap:8px;align-items:center"><button type="button" id="trClipWatchNow" class="trClipBtn secondary" style="flex:0 0 auto;padding:6px 10px;font-size:12px">지금 확인</button><span id="trClipWatchState"></span></div>';
     const anchor = card.querySelector("#trClipDiagWrap");
     card.insertBefore(box, anchor || null);
+    // v6: hide the legacy v4 "tab-focus auto-sync" row (superseded by autoPush above).
+    const legacyAuto = document.getElementById("trClipAuto");
+    if (legacyAuto && legacyAuto.parentElement) legacyAuto.parentElement.hidden = true;
     const hostPref = box.querySelector("#trClipWatchHostPref");
     const localPref = box.querySelector("#trClipWatchLocalPref");
     const autoPref = box.querySelector("#trClipWatchAutoPref");
+    const pushPref = box.querySelector("#trClipWatchPushPref");
     const pollPref = box.querySelector("#trClipWatchPollPref");
     hostPref.checked = getPref("host") === "1";
     localPref.checked = getPref("local") === "1";
     autoPref.checked = getPref("auto") === "1";
+    pushPref.checked = getPref("autoPush") === "1";
     pollPref.value = String(st.pollMs);
     hostPref.addEventListener("change", () => { setPref("host", hostPref.checked ? "1" : "0"); if (hostPref.checked) void checkHost(true); });
     localPref.addEventListener("change", () => { setPref("local", localPref.checked ? "1" : "0"); if (localPref.checked) { st.interacted = true; st.readBlocked = false; void checkDevice(true); } });
     autoPref.addEventListener("change", () => { setPref("auto", autoPref.checked ? "1" : "0"); });
+    pushPref.addEventListener("change", () => { setPref("autoPush", pushPref.checked ? "1" : "0"); });
     pollPref.addEventListener("change", () => { st.pollMs = Number(pollPref.value) || 3000; setPref("poll", st.pollMs); schedule(); log("poll interval = " + st.pollMs + "ms"); });
     box.querySelector("#trClipWatchNow").addEventListener("click", () => { st.interacted = true; st.readBlocked = false; void checkHost(true); void checkDevice(true); });
     updateStatusLine();
@@ -584,7 +623,7 @@ ${WATCH_START_MARKER}
   window.__trClipWatchHideBanner = hideBanner;
   window.__trClipWatchShowBanner = showBanner;
   window.__trClipWatchToast = () => st.banner;
-  log("watcher armed (poll=" + st.pollMs + "ms, host=" + getPref("host") + ", local=" + getPref("local") + ", autoPull=" + getPref("auto") + ")");
+  log("watcher armed (poll=" + st.pollMs + "ms, host=" + getPref("host") + ", local=" + getPref("local") + ", autoPull=" + getPref("auto") + ", autoPush=" + getPref("autoPush") + ")");
   pump();
   schedule();
 })();
