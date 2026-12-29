@@ -1,14 +1,14 @@
 #!/usr/bin/env node
-// TailRemote clipboard patch v6 (for current app.js, verified 2026-12-29 against installed build)
+// TailRemote clipboard patch v7 (for current app.js, verified 2026-12-29/30 against installed build)
 // - Patch 1: clipboard-rich messages were swallowed (returned without fetching plain text).
 //   Fix: also trigger the same GET /api/clipboard fetch path used for clipboard-text with fetch:true.
 // - Addon A (v4): always-available Clipboard toolbar button + modal (Alt+Shift+C) for manual pull/push
-//   plus diagnostics. Its tab-focus auto-sync is retired in v6 (the watcher's autoPush replaces it).
+//   plus diagnostics. Its tab-focus auto-sync is retired (the watcher's autoPush replaces it).
 // - Addon B (v5+): clipboard WATCHER - polls GET /api/clipboard (default every 3s).
-//   v6 default is FULLY AUTOMATIC both ways: a copy on the PC lands in this device's clipboard
-//   (autoPull, default ON) and a copy on this device is pushed to the PC (autoPush, default ON), so no
-//   button press is needed. The toast is passive feedback; an action button appears only when the
-//   automatic write/push is blocked. Both toggles can be switched off in the modal.
+//   v6 made it FULLY AUTOMATIC both ways (autoPull/autoPush, both ON by default).
+//   v7 adds the missing piece browsers force on us: a page may only touch the clipboard while its
+//   window is FOCUSED, so a copy that arrives while the tab is in the background is queued and
+//   auto-applied the moment the window is focused again (no button press).
 // Safe & reversible: creates app.js.orig.bak on first apply, validates JS syntax before writing.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -17,7 +17,7 @@ import path from "node:path";
 
 const DEFAULT_TARGET = "C:\\Program Files\\TailRemote\\Web\\app.js";
 const BACKUP_SUFFIX = ".orig.bak";
-const PATCH_VERSION = 6;
+const PATCH_VERSION = 7;
 const START_MARKER = "/* === TAILREMOTE_CLIPBOARD_PATCH_START === */";
 const END_MARKER = "/* === TAILREMOTE_CLIPBOARD_PATCH_END === */";
 const WATCH_START_MARKER = "/* === TAILREMOTE_CLIPBOARD_WATCH_START === */";
@@ -296,7 +296,7 @@ ${WATCH_START_MARKER}
     pollMs: Number(getPref("poll")) || 3000,
     checks: 0, lastCheck: "", lastErr: "", readBlocked: false, readWarned: false,
     interacted: false, badge: false, timer: null, busy: false,
-    hostBaselineDone: false, localBaselineDone: false,
+    hostBaselineDone: false, localBaselineDone: false, pendingHost: null,
     banner: null, bannerDir: "host", bannerText: ""
   };
   window.__trClipWatch = st;
@@ -358,6 +358,7 @@ ${WATCH_START_MARKER}
   async function checkHost(force) {
     if (!force && getPref("host") !== "1") return;
     if (document.hidden && !force) return;
+    void retryPendingHost();
     if (st.busy) return;
     st.busy = true;
     try {
@@ -392,11 +393,13 @@ ${WATCH_START_MARKER}
             setBadge(false);
             log("PC clipboard change len=" + cur.text.length + " autoPull=ok");
           } else {
-            showBanner("host", "PC에서 복사했습니다 — 자동 복사가 막혀 아래 버튼을 누르세요", cur.text, true);
+            st.pendingHost = { sig: cur.sig, kind: cur.kind, text: cur.text };
+            showBanner("host", "PC에서 복사했습니다 — 창을 앞으로 가져오면 자동으로 들어갑니다(또는 아래 버튼)", cur.text, true);
             setBadge(true);
-            log("PC clipboard change len=" + cur.text.length + " autoPull=blocked");
+            log("PC clipboard change len=" + cur.text.length + " autoPull=blocked (pending retry)");
           }
         } else {
+          st.pendingHost = null;
           showBanner("host", "PC에서 복사했습니다 — 가져올까요?", cur.text, true);
           setBadge(true);
           log("PC clipboard change len=" + cur.text.length);
@@ -412,6 +415,24 @@ ${WATCH_START_MARKER}
       log(st.lastErr);
       updateStatusLine();
     } finally { st.busy = false; }
+  }
+
+  // A copy that arrived while the window was unfocused: Chrome blocks the write, so retry the moment
+  // the page is focused again - the user should not have to press anything.
+  async function retryPendingHost() {
+    if (!st.pendingHost || getPref("auto") !== "1") return;
+    if (document.hidden) return;
+    try { if (typeof document.hasFocus === "function" && !document.hasFocus()) return; } catch {}
+    const p = st.pendingHost;
+    const text = p ? p.text : "";
+    if (!text) return;
+    const ok = await writeLocalClipboard(text);
+    if (!ok) return;
+    st.localSig = sigOf(text); st.localText = text;
+    st.pendingHost = null;
+    showBanner("host", "PC 복사 내용을 이 기기 클립보드에 넣었습니다 — 여기서 Ctrl+V", text, false);
+    setBadge(false);
+    log("pending auto-pull retried ok len=" + text.length);
   }
 
   async function checkDevice(force) {
@@ -447,7 +468,9 @@ ${WATCH_START_MARKER}
       }
     } catch (e) {
       const name = e && e.name ? e.name : String(e);
-      if (name === "NotAllowedError" || name === "SecurityError") st.readBlocked = true;
+      let focused = true;
+      try { focused = !document.hidden && document.hasFocus(); } catch {}
+      if ((name === "NotAllowedError" || name === "SecurityError") && focused) st.readBlocked = true;
       warnReadOnce("기기 클립보드 읽기 불가(" + name + ") — 붙여넣기 후 [PC로 보내기]를 쓰세요");
     }
   }
@@ -611,9 +634,9 @@ ${WATCH_START_MARKER}
   }
 
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) { void checkHost(false).catch(() => {}); void checkDevice(false).catch(() => {}); }
+    if (!document.hidden) { void retryPendingHost().catch(() => {}); void checkHost(false).catch(() => {}); void checkDevice(false).catch(() => {}); }
   });
-  window.addEventListener("focus", () => { void checkDevice(false).catch(() => {}); });
+  window.addEventListener("focus", () => { void retryPendingHost().catch(() => {}); void checkDevice(false).catch(() => {}); });
   window.addEventListener("pointerdown", () => { if (!st.interacted) { st.interacted = true; void checkDevice(false).catch(() => {}); } }, { capture: true, passive: true });
   window.addEventListener("keydown", (ev) => { if (ev.altKey && ev.shiftKey && ev.code === "KeyC") setBadge(false); });
   window.addEventListener("load", () => { pump(); void checkHost(true).catch(() => {}); });
