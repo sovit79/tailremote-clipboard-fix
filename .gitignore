@@ -1,0 +1,12 @@
+# patch/test artifacts
+app.js.orig.bak
+app.js.orig.bak.stale-*
+*.orig.bak
+gen/
+chrome-prof/
+
+# editor / os
+node_modules/
+*.log
+Thumbs.db
+desktop.ini

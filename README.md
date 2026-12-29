@@ -1,4 +1,12 @@
+<img src="docs/images/banner.png" alt="TailRemote Clipboard Patch" width="100%">
+
 # TailRemote Clipboard Patch
+
+![license](https://img.shields.io/badge/license-MIT-22d3ee) ![platform](https://img.shields.io/badge/platform-Windows%2011%20%C2%B7%20PowerShell-0ea5e9) ![patch](https://img.shields.io/badge/patch-v7-f59e0b) ![transport](https://img.shields.io/badge/transport-Tailscale-2EC4D6) ![test](https://img.shields.io/badge/tests-2%2F2%20pass-22d3ee)
+
+> **비공식(clean-room) 로컬 패치**입니다 — TailRemote / `LewisOrton/tailremote` 와 무관하며, 업스트림 저장소에는 PR하지 않습니다(로컬 사본으로만 유지). TailRemote 본체는 AGPL-3.0이며, 이 저장소의 패치 스크립트·애드온만 MIT입니다. 적용 전 `--check`로 설치본과 호환되는지 확인하고, 문제가 생기면 `--restore`로 원복하세요.
+>
+> Unofficial, clean-room local patch. Not affiliated with TailRemote. Nothing here is submitted upstream.
 
 **Automatic two-way clipboard sync for [TailRemote](https://tailremote.com) — copy on the host PC and it is already in your browser's clipboard (no button), copy on your phone and it is already in the PC's clipboard (no button). Plus a 📋 toolbar button/modal for manual control.**
 
@@ -16,7 +24,11 @@ TailRemote's built-in clipboard sync drops rich/clipboard content (copied from C
 
 ## Install
 
-Run PowerShell **as Administrator**:
+```powershell
+git clone https://github.com/sovit79/tailremote-clipboard-fix.git d:\github\tailremote-clipboard-fix
+```
+
+Then run PowerShell **as Administrator**:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "d:\github\tailremote-clipboard-fix\apply-patch.ps1"
@@ -144,6 +156,8 @@ node --test test/patch.test.mjs
 | `apply-patch.ps1` | 관리자 권한 승격 포함 적용 스크립트 |
 | `restore-patch.ps1` | 관리자 권한 승격 포함 원복 스크립트 |
 | `test/patch.test.mjs` | 적용/복원/멱등성/업그레이드 테스트 |
+| `LICENSE` | MIT (패치 스크립트·애드온. TailRemote 본체는 AGPL-3.0) |
+| `docs/images/banner.png` | README 배너 이미지 |
 
 ## ☕ 후원 (Solana)
 
