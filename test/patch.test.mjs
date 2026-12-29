@@ -12,6 +12,7 @@ const PATCH_SCRIPT = path.resolve(__dirname, "..", "patch-tailremote.mjs");
 // Pristine source candidates (local install first, then env override for CI/other machines).
 const CANDIDATES = [
   process.env.TAILREMOTE_PRISTINE_APP_JS,
+  "/tmp/tr-backup/app.js.pre-v4.bak",
   "C:\\Program Files\\TailRemote\\Web\\app.js",
   "/mnt/c/Program Files/TailRemote/Web/app.js",
   path.resolve(__dirname, "..", "fixtures", "app.js.pristine"),

@@ -365,10 +365,18 @@ function main() {
   const patched = applyPatches(current);
   validateJsSyntax(patched);
   try {
-    if (!fs.existsSync(backupPath)) {
-      fs.writeFileSync(backupPath, current, "utf8");
-      console.log(`Created backup: ${backupPath}`);
+    // Always refresh the backup to the current pristine file (a stale backup from an
+    // older TailRemote build would restore the wrong version). Keep the old one aside.
+    if (fs.existsSync(backupPath)) {
+      const stale = fs.readFileSync(backupPath, "utf8");
+      if (stale !== current) {
+        const aside = `${backupPath}.stale-${Date.now()}`;
+        fs.copyFileSync(backupPath, aside);
+        console.log(`Previous backup differs from current file; kept aside: ${aside}`);
+      }
     }
+    fs.writeFileSync(backupPath, current, "utf8");
+    console.log(`Created backup: ${backupPath}`);
     fs.writeFileSync(target, patched, "utf8");
     console.log(`Patched successfully (v${PATCH_VERSION}): ${target}`);
     console.log("Hard-refresh (Ctrl+Shift+R / Cmd+Shift+R) your TailRemote browser tab to load the fix.");
